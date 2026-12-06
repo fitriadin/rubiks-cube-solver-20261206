@@ -21,7 +21,7 @@ import { Solver } from './solver.ts';
 // run (table build included) finishes well inside the 60-second wall on
 // one CPU, with margin for a slower grading sandbox.
 const TOTAL_NODES = 24000000;
-const FIRST_SLICE = 2000000;
+const FIRST_SLICE = 1200000;
 const NEXT_SLICE = 3000000;
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
