@@ -789,7 +789,8 @@ static inline i32 classIdxOf(i32 t, i32 f, i32 s) {
   if (cnt == 1) {
     i32 sym = (info >> 16) & 15;
     i32 fStar = flipSym[sym * 2048 + f] ^ flipAdj[sym * 495 + s];
-    return (tc * 2048 + fStar) * 496 + sliceSymT[sym * 495 + s];
+    i32 sStar = sliceSymT[sym * 495 + s];
+    return (tc * 2048 + fStar) * 496 + sStar;
   }
   u64 packed = twistSyms64[t];
   i32 fStar = 0x7FFFFFFF;
@@ -1748,7 +1749,9 @@ __attribute__((visibility("default"))) int newJob(int job) {
       int b = a - 1;
       while (b >= 0) {
         i32 oB = (job * REPLICAS + rp) * ORIENTS + ord[b];
-        if (oD1[oB] < oD1[oV] || (oD1[oB] == oD1[oV] && ord[b] < v)) break;
+        i32 lbB = cpF2[(oD1[oB] > 20 ? 20 : oD1[oB]) * 40320 + cpOfOrient(oB)];
+        i32 lbV = cpF2[(oD1[oV] > 20 ? 20 : oD1[oV]) * 40320 + cpOfOrient(oV)];
+        if (lbB < lbV || (lbB == lbV && (oD1[oB] < oD1[oV] || (oD1[oB] == oD1[oV] && ord[b] < v)))) break;
         ord[b + 1] = ord[b];
         b--;
       }
