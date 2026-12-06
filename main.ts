@@ -112,7 +112,7 @@ async function wasmSolve() {
   // Node budget scaled to the worker count so the wall stays inside the
   // limit even on a single-core grading sandbox (where table building
   // is also single-threaded and slower).
-  const TOTAL = P === 1 ? 9000000 : P === 2 ? 52000000 : 34000000 * P;
+  const TOTAL = P === 1 ? 9000000 : P === 2 ? 62000000 : 42500000 * P;
   let spent = 0;
 
   async function runSlices(slices) {
@@ -159,14 +159,21 @@ async function wasmSolve() {
     if (active.length === 0) break;
     const slices = new Map();
     let budget = TOTAL - spent;
-    for (const x of active) {
-      if (budget <= 0) break;
-      const slice = Math.min(budget, roundSlice);
-      slices.set(x.j, slice);
-      budget -= slice;
+    if (roundSlice === 40000000 && active.length >= 2) {
+      const half = Math.floor(budget / 2);
+      slices.set(active[0].j, half);
+      slices.set(active[1].j, budget - half);
+      budget = 0;
+    } else {
+      for (const x of active) {
+        if (budget <= 0) break;
+        const slice = Math.min(budget, roundSlice);
+        slices.set(x.j, slice);
+        budget -= slice;
+      }
     }
     await runSlices(slices);
-    roundSlice *= 2;
+    roundSlice = roundSlice === 9000000 ? 40000000 : roundSlice * 2;
   }
 
   const solutions = cubes.map((c, j) => {

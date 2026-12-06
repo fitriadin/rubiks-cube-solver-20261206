@@ -939,6 +939,8 @@ static i32 rowUsed[512 * 2048];
 static i32 rowBufW[MAXW * 495];
 static i32 gBfsNUsed, gBfsNItems, gBfsLevel;
 static i32 bfsAnyW[MAXW];
+static i32 activeW[MAXW * 192 * 2048];
+static i32 activeCntW[MAXW];
 
 // (twistClass, cp) and (twistClass, c8) pair bounds: min over relaxed
 // paths (twist-class transitions are set-valued: any class reachable
@@ -1015,43 +1017,14 @@ static void bfsSetup(void) {
   i32 nGroups = nTwistClass * 2048;
   i32 total = nGroups * 495;
   for (i32 i = 0; i < total; i++) distJ[i] = -1;
-  // Precompute all (group, move) items sorted by neighbor-table row.
-  {
-    static i32 rowCount[512 * 2048];
-    i32 nUsed = 0;
-    for (int g = 0; g < nGroups; g++) {
-      for (int m = 0; m < 18; m++) {
-        u64 tr = transC[g * 18 + m];
-        i32 rowKey = mask2Idx[(i32)((tr >> 8) & 0xFFFF)] * 2048 + (i32)(tr >> 24);
-        if (rowCount[rowKey] == 0) rowUsed[nUsed++] = rowKey;
-        rowCount[rowKey]++;
-      }
-    }
-    i32 sum = 0;
-    for (int i = 0; i < nUsed; i++) {
-      i32 rk = rowUsed[i];
-      rowStart[rk] = sum;
-      sum += rowCount[rk];
-      rowCount[rk] = 0;
-    }
-    // rowStart[rk] = start; use a scratch copy of starts for scattering.
-    static i32 rowPos[512 * 2048];
-    for (int i = 0; i < nUsed; i++) rowPos[rowUsed[i]] = rowStart[rowUsed[i]];
-    for (int g = 0; g < nGroups; g++) {
-      for (int m = 0; m < 18; m++) {
-        u64 tr = transC[g * 18 + m];
-        i32 rowKey = mask2Idx[(i32)((tr >> 8) & 0xFFFF)] * 2048 + (i32)(tr >> 24);
-        itGM2[rowPos[rowKey]++] = g * 18 + m;
-      }
-    }
-    gBfsNUsed = nUsed;
-    gBfsNItems = sum;
-  }
   i32 startIdx = classIdxOf(0, 0, SOLVED_SLICE);
   distJ[startIdx] = 0;
   i32 startG = startIdx / 495, startS = startIdx % 495;
   curMask[startG * 8 + (startS >> 6)] |= (u64)1 << (startS & 63);
   visMask[startG * 8 + (startS >> 6)] |= (u64)1 << (startS & 63);
+  for (int i = 0; i < MAXW; i++) activeCntW[i] = 0;
+  activeW[0] = startG;
+  activeCntW[0] = 1;
   maxDistJ = 0;
   gBfsLevel = 0;
 }
@@ -1061,38 +1034,43 @@ __attribute__((visibility("default"))) void bfsCollect(void) {
 }
 
 __attribute__((visibility("default"))) void bfsExpand(int participants) {
-  i32 *rowBuf = &rowBufW[workerId * 495];
   u64 *nextMask = &nextMaskW[workerId * 192 * 2048 * 8];
-  for (int i = 0; i < gBfsNUsed; i++) {
-    if (i % participants != workerId) continue;
-    i32 rk = rowUsed[i];
-    i32 startPos = rowStart[rk];
-    i32 endPos = (i + 1 < gBfsNUsed) ? rowStart[rowUsed[i + 1]] : gBfsNItems;
-    int anyActive = 0;
-    for (i32 j = startPos; j < endPos; j++) {
-      u64 *cm = &curMask[(itGM2[j] / 18) * 8];
-      if (cm[0] | cm[1] | cm[2] | cm[3] | cm[4] | cm[5] | cm[6] | cm[7]) { anyActive = 1; break; }
-    }
-    if (!anyActive) continue;
-    nbBuildRow(rk / 2048, rk % 2048, rowBuf);
-    for (i32 j = startPos; j < endPos; j++) {
-      i32 gm = itGM2[j];
-      i32 g = gm / 18;
+  i32 idx = 0;
+  for (int src = 0; src < participants; src++) {
+    i32 cnt = activeCntW[src];
+    i32 *list = &activeW[src * 192 * 2048];
+    for (int li = 0; li < cnt; li++, idx++) {
+      if (idx % participants != workerId) continue;
+      i32 g = list[li];
       u64 *cm = &curMask[g * 8];
-      if (!(cm[0] | cm[1] | cm[2] | cm[3] | cm[4] | cm[5] | cm[6] | cm[7])) continue;
-      i32 m = gm % 18;
-      i32 tc2 = (i32)(transC[gm] & 0xFF);
-      for (int w = 0; w < 8; w++) {
-        u64 word = cm[w];
-        while (word) {
-          int s = w * 64 + __builtin_ctzll(word);
-          word &= word - 1;
-          if (s >= 495) continue;
-          i32 s2 = sliceMove[s * 18 + m];
-          i32 v = rowBuf[s2];
-          i32 g2 = tc2 * 2048 + (v & 2047);
-          i32 sStar = v >> 11;
-          nextMask[g2 * 8 + (sStar >> 6)] |= (u64)1 << (sStar & 63);
+      for (int m = 0; m < 18; m++) {
+        u64 tr = transC[g * 18 + m];
+        i32 tc2 = (i32)(tr & 0xFF);
+        i32 mask = (i32)((tr >> 8) & 0xFFFF);
+        i32 f2raw = (i32)(tr >> 24);
+        // syms in mask, precomputed per move for this group
+        i32 syms[16], nsym = 0;
+        for (int sym = 0; sym < 16; sym++) if (mask & (1 << sym)) syms[nsym++] = sym;
+        for (int w = 0; w < 8; w++) {
+          u64 word = cm[w];
+          while (word) {
+            int s = w * 64 + __builtin_ctzll(word);
+            word &= word - 1;
+            if (s >= 495) continue;
+            i32 s2raw = sliceMove[s * 18 + m];
+            i32 fStar = 0x7FFFFFFF, sStar = 0x7FFFFFFF;
+            for (int k = 0; k < nsym; k++) {
+              i32 sym = syms[k];
+              i32 v = flipSym[sym * 2048 + f2raw] ^ flipAdj[sym * 495 + s2raw];
+              if (v < fStar) { fStar = v; sStar = sliceSymT[sym * 495 + s2raw]; }
+              else if (v == fStar) {
+                i32 sv = sliceSymT[sym * 495 + s2raw];
+                if (sv < sStar) sStar = sv;
+              }
+            }
+            i32 g2 = tc2 * 2048 + fStar;
+            nextMask[g2 * 8 + (sStar >> 6)] |= (u64)1 << (sStar & 63);
+          }
         }
       }
     }
@@ -1104,7 +1082,10 @@ __attribute__((visibility("default"))) void bfsMerge(int participants) {
   i32 g0 = (i32)((i64)nGroups * workerId / participants);
   i32 g1 = (i32)((i64)nGroups * (workerId + 1) / participants);
   int any = 0;
+  i32 *myActive = &activeW[workerId * 192 * 2048];
+  i32 myCnt = 0;
   for (int g = g0; g < g1; g++) {
+    int gAny = 0;
     for (int w = 0; w < 8; w++) {
       u64 acc = 0;
       for (int k = 0; k < participants; k++) {
@@ -1114,7 +1095,7 @@ __attribute__((visibility("default"))) void bfsMerge(int participants) {
       u64 nb = acc & ~visMask[g * 8 + w];
       visMask[g * 8 + w] |= nb;
       curMask[g * 8 + w] = nb;
-      if (nb) any = 1;
+      if (nb) { any = 1; gAny = 1; }
       u64 word = nb;
       while (word) {
         int s = w * 64 + __builtin_ctzll(word);
@@ -1122,7 +1103,9 @@ __attribute__((visibility("default"))) void bfsMerge(int participants) {
         if (s < 495) distJ[g * 495 + s] = (i8)(gBfsLevel + 1);
       }
     }
+    if (gAny) myActive[myCnt++] = g;
   }
+  activeCntW[workerId] = myCnt;
   bfsAnyW[workerId] = any;
 }
 
@@ -1828,7 +1811,7 @@ static i32 runReplica(i32 job, i32 rep, i32 slice) {
       }
     }
     if (!progressed) break;
-    if (repQuantum[rIdx] < 32000000) repQuantum[rIdx] *= 2;
+    if (repQuantum[rIdx] < 2000000) repQuantum[rIdx] *= 2;
   }
   return slice - remaining;
 }
