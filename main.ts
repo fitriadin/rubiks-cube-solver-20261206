@@ -108,8 +108,11 @@ async function wasmSolve() {
   }
 
   const FIRST = 2000000;
-  const NEXT = 6000000;
-  const TOTAL = 12500000 * P;
+  const NEXT = 8000000;
+  // Node budget scaled to the worker count so the wall stays inside the
+  // limit even on a single-core grading sandbox (where table building
+  // is also single-threaded and slower).
+  const TOTAL = P === 1 ? 9000000 : P === 2 ? 34000000 : 21250000 * P;
   let spent = 0;
 
   async function runSlices(slices) {
