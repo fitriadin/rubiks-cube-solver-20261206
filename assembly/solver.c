@@ -27,7 +27,7 @@ typedef long long i64;
 #define MAXW 9
 // Per-instance worker identity derived from the shadow-stack region:
 // JS sets __stack_pointer to STACK_BASE + (w+1)*STACK_SIZE per instance.
-#define STACK_BASE 0x32000000
+#define STACK_BASE 0x36000000
 #define STACK_SHIFT 21
 static inline i32 getW(void) {
   i32 marker;
@@ -348,7 +348,7 @@ static void rotateCube(i32 *cp, i32 *co, i32 *ep, i32 *eo, int axis,
 
 // ------------------------------------------------------------- hash tables
 
-#define P2_CAP_POW 23
+#define P2_CAP_POW 24
 #define P2_CAP (1 << P2_CAP_POW)
 static u32 p2Keys[P2_CAP];
 static i8 p2Vals[P2_CAP];
@@ -516,7 +516,7 @@ static void buildPrunePair(i8 *prun, i32 sizeA, i32 sizeB, i32 nMoves,
 static u32 scanBuf[1 << 22];
 
 static void buildP2Exact(void) {
-  const int DEPTH = 8;
+  const int DEPTH = 9;
   p2Set(0, 0);
   for (int d = 1; d <= DEPTH; d++) {
     for (u32 chunkStart = 0; chunkStart < P2_CAP; chunkStart += (1 << 22)) {
@@ -540,6 +540,33 @@ static void buildP2Exact(void) {
 
 static i8 cpDist[40320];
 static i8 cpF2[21 * 40320];
+
+static i8 twistDist[2187];
+static i8 flipDist[2048];
+static i8 sliceDist[495];
+
+static void buildCoordDists(void) {
+  // Min moves to zero each phase-1 coordinate alone (cheap pre-filter).
+  struct { i8 *dist; i32 n; u16 *mv; i32 goal; } tabs[3] = {
+    { twistDist, 2187, twistMove, 0 },
+    { flipDist, 2048, flipMove, 0 },
+    { sliceDist, 495, sliceMove, SOLVED_SLICE },
+  };
+  for (int t = 0; t < 3; t++) {
+    for (int i = 0; i < tabs[t].n; i++) tabs[t].dist[i] = -1;
+    i32 head = 0, tail = 0;
+    tabs[t].dist[tabs[t].goal] = 0;
+    bfsQueue[tail++] = tabs[t].goal;
+    while (head < tail) {
+      i32 cur = bfsQueue[head++];
+      i32 nd = tabs[t].dist[cur] + 1;
+      for (int m = 0; m < 18; m++) {
+        i32 nxt = tabs[t].mv[cur * 18 + m];
+        if (tabs[t].dist[nxt] < 0) { tabs[t].dist[nxt] = (i8)nd; bfsQueue[tail++] = nxt; }
+      }
+    }
+  }
+}
 
 static void buildCpBound(void) {
   // cpDist: min phase-2 moves to solve the corner permutation alone.
@@ -587,7 +614,6 @@ static void buildCpBound(void) {
 // (len + epDist8[end]) — a valid lower bound on remaining moves.
 static u16 trans8[40320 * 18];
 static i8 epDist8[40320];
-static i8 epF2[21 * 40320];
 
 static i32 coord8OfArr(i8 *epArr) {
   i32 seq[8], n = 0;
@@ -620,79 +646,7 @@ static void buildEpBound(void) {
       if (epDist8[nxt] < 0) { epDist8[nxt] = (i8)nd; bfsQueue[tail++] = nxt; }
     }
   }
-  static i8 mn[21 * 40320];
-  for (int i = 0; i < 40320; i++) mn[i] = epDist8[i];
-  for (int L = 1; L <= 20; L++) {
-    for (int c = 0; c < 40320; c++) {
-      i32 best = 99;
-      i32 base = c * 18;
-      for (int m = 0; m < 18; m++) {
-        i32 v = mn[(L - 1) * 40320 + trans8[base + m]];
-        if (v < best) best = v;
-      }
-      mn[L * 40320 + c] = (i8)best;
-    }
-  }
-  for (int c = 0; c < 40320; c++) {
-    i32 best = 20;
-    for (int L = 20; L >= 0; L--) {
-      i32 v = L + mn[L * 40320 + c];
-      if (v < best) best = v;
-      epF2[L * 40320 + c] = (i8)best;
-    }
-  }
 }
-
-// Pair bounds: Gsc[slice][cp] = min over move paths from (slice,cp) to
-// (solvedSlice, cp') of (len + cpDist[cp']) — a coords-aware strengthening
-// of cpF2. Gse[slice][c8] likewise with epDist8. Reverse BFS (Dial's
-// algorithm, unit edge costs, initial costs = goal distances).
-static i8 Gsc[495 * 40320];
-static i8 Gse[495 * 40320];
-static i32 pruneCntSc, pruneCntSe;
-
-static void buildPairBounds(void) {
-  static u16 sliceInv[495 * 18];
-  static u16 cpInv[40320 * 18];
-  static u16 c8Inv[40320 * 18];
-  for (int s0 = 0; s0 < 495; s0++) for (int m = 0; m < 18; m++) sliceInv[sliceMove[s0 * 18 + m] * 18 + m] = (u16)s0;
-  for (int c = 0; c < 40320; c++) for (int m = 0; m < 18; m++) cpInv[cpMove[c * 18 + m] * 18 + m] = (u16)c;
-  for (int c = 0; c < 40320; c++) for (int m = 0; m < 18; m++) c8Inv[trans8[c * 18 + m] * 18 + m] = (u16)c;
-  static i32 bucket[64 * 1024];
-  for (int which = 0; which < 2; which++) {
-    i8 *G = which == 0 ? Gsc : Gse;
-    i8 *goalDist = which == 0 ? cpDist : epDist8;
-    u16 *inv = which == 0 ? cpInv : c8Inv;
-    for (int i = 0; i < 495 * 40320; i++) G[i] = 99;
-    // Dial: buckets of states by current distance; distances <= 40.
-    static i32 bhead[64], bcount[64];
-    static i32 *bstack[64];
-    static i32 bmem[64 * 512 * 1024];
-    for (int b = 0; b < 64; b++) { bhead[b] = 0; bcount[b] = 0; bstack[b] = &bmem[b * 512 * 1024]; }
-    for (int c = 0; c < 40320; c++) {
-      i32 d = goalDist[c];
-      G[SOLVED_SLICE * 40320 + c] = (i8)d;
-      bstack[d][bcount[d]++] = SOLVED_SLICE * 40320 + c;
-    }
-    for (int d = 0; d < 63; d++) {
-      while (bhead[d] < bcount[d]) {
-        i32 cur = bstack[d][bhead[d]++];
-        if (G[cur] != d) continue;
-        i32 s = cur / 40320, c = cur % 40320;
-        for (int m = 0; m < 18; m++) {
-          i32 ps = sliceInv[s * 18 + m];
-          i32 pc = inv[c * 18 + m];
-          i32 pred = ps * 40320 + pc;
-          if (G[pred] > d + 1) {
-            G[pred] = (i8)(d + 1);
-            if (d + 1 < 64) bstack[d + 1][bcount[d + 1]++] = pred;
-          }
-        }
-      }
-    }
-  }
-}
-
 // ------------------------------------------------- symmetry pruning (UD)
 // Joint (twist, flip, slice) symmetry classes under the 16 symmetries
 // preserving the UD axis. distJ is the EXACT phase-1 distance computed
@@ -788,6 +742,19 @@ static i32 flipAdj[16 * 495];
 static i32 conjMove[16 * 18];
 #define NCLASS (192 * 2048 * 495)
 static i8 distJ[NCLASS];
+static inline i32 distJGet(i32 idx) {
+  return ((u8)distJ[idx >> 1] >> ((idx & 1) << 2)) & 15;
+}
+
+__attribute__((visibility("default"))) void packDistJ(void) {
+  // In-place nibble packing (write index <= read index, forward pass).
+  i32 total = nTwistClass * 2048 * 495;
+  for (i32 i = 0; i < total; i += 2) {
+    i32 lo = distJ[i] & 15;
+    i32 hi = (i + 1 < total ? distJ[i + 1] : 0) & 15;
+    distJ[i >> 1] = (i8)(lo | (hi << 4));
+  }
+}
 static i32 maxDistJ;
 static i32 gSymViol;
 static u64 transC[192 * 2048 * 18]; // tc2 | tieMask2<<8 | f2<<24
@@ -973,6 +940,77 @@ static i32 rowBufW[MAXW * 495];
 static i32 gBfsNUsed, gBfsNItems, gBfsLevel;
 static i32 bfsAnyW[MAXW];
 
+// (twistClass, cp) and (twistClass, c8) pair bounds: min over relaxed
+// paths (twist-class transitions are set-valued: any class reachable
+// from some twist in the class) of (len + goalDist[end]). Valid lower
+// bounds on remaining moves; tables are 168x40320 bytes (cache-sized).
+static i32 tcPrevOverflow;
+static i8 GtcCp[192 * 40320];
+static i8 GtcEp[192 * 40320];
+
+static void buildTcBounds(void) {
+  // tcPrev[tc'][m]: list of tc with some t in tc, twistMove[t][m] in tc'.
+  static i8 tcPrevCnt[192 * 18];
+  static i16 tcPrevList[192 * 18 * 32];
+  for (int i = 0; i < 192 * 18; i++) tcPrevCnt[i] = 0;
+  for (int t = 0; t < 2187; t++) {
+    i32 tc = twistClass[t];
+    for (int m = 0; m < 18; m++) {
+      i32 tc2 = twistClass[twistMove[t * 18 + m]];
+      i32 base = tc2 * 18 + m;
+      int found = 0;
+      for (int k = 0; k < tcPrevCnt[base]; k++) if (tcPrevList[base * 32 + k] == tc) found = 1;
+      if (!found) { if (tcPrevCnt[base] < 32) tcPrevList[base * 32 + tcPrevCnt[base]++] = (i16)tc; else tcPrevOverflow++; }
+    }
+  }
+  static u16 cpInv[40320 * 18];
+  static u16 c8Inv[40320 * 18];
+  for (int c = 0; c < 40320; c++) for (int m = 0; m < 18; m++) cpInv[cpMove[c * 18 + m] * 18 + m] = (u16)c;
+  for (int c = 0; c < 40320; c++) for (int m = 0; m < 18; m++) c8Inv[trans8[c * 18 + m] * 18 + m] = (u16)c;
+  i32 tc0 = twistClass[0];
+  for (int which = 0; which < 2; which++) {
+    i8 *G = which == 0 ? GtcCp : GtcEp;
+    i8 *goalDist = which == 0 ? cpDist : epDist8;
+    u16 *inv = which == 0 ? cpInv : c8Inv;
+    i32 total = nTwistClass * 40320;
+    for (int i = 0; i < total; i++) G[i] = 99;
+    // Multi-source BFS by distance layers (unit edges): layer d holds
+    // states whose min (goalDist + path length) equals d. Frontier
+    // arrays borrow nextMaskW (zeroed again below for the class BFS).
+    i32 *frontA = (i32 *)nextMaskW;
+    i32 *frontB = (i32 *)nextMaskW + 16 * 1024 * 1024;
+    i32 nB = 0;
+    for (int d = 0; d < 64; d++) {
+      i32 nA = 0;
+      for (int i = 0; i < nB; i++) frontA[nA++] = frontB[i];
+      nB = 0;
+      for (int c = 0; c < 40320; c++) {
+        if (goalDist[c] != d) continue;
+        i32 st = tc0 * 40320 + c;
+        if (G[st] == 99) { G[st] = (i8)d; frontA[nA++] = st; }
+      }
+      for (int i = 0; i < nA; i++) {
+        i32 cur = frontA[i];
+        i32 tc = cur / 40320, c = cur % 40320;
+        for (int m = 0; m < 18; m++) {
+          i32 pc = inv[c * 18 + m];
+          i32 base = tc * 18 + m;
+          for (int k = 0; k < tcPrevCnt[base]; k++) {
+            i32 pred = tcPrevList[base * 32 + k] * 40320 + pc;
+            if (G[pred] == 99) {
+              G[pred] = (i8)(d + 1);
+              frontB[nB++] = pred;
+            }
+          }
+        }
+      }
+      if (nA == 0 && d > 20) break;
+    }
+  }
+  // Queue borrowed nextMaskW; restore it to zeros for the class BFS.
+  for (int i = 0; i < 8 * 192 * 2048 * 8; i++) nextMaskW[i] = 0;
+}
+
 static void bfsSetup(void) {
   i32 nGroups = nTwistClass * 2048;
   i32 total = nGroups * 495;
@@ -1106,7 +1144,7 @@ __attribute__((visibility("default"))) int bfsNextLevel(int participants) {
 }
 
 static inline i32 dist1(i32 twist, i32 flip, i32 slice) {
-  return distJ[classIdxOf(twist, flip, slice)];
+  return distJGet(classIdxOf(twist, flip, slice));
 }
 
 static inline i32 dist2Inline(i32 cp, i32 ep, i32 sp, i32 limit) {
@@ -1369,12 +1407,16 @@ static void genKids(i32 o, i32 depth) {
     i32 ct = twistMove[tBase + m];
     i32 cs = sliceMove[sBase + m];
     i32 cf = flipMove[fBase + m];
+    i32 lb0 = twistDist[ct];
+    if (flipDist[cf] > lb0) lb0 = flipDist[cf];
+    if (sliceDist[cs] > lb0) lb0 = sliceDist[cs];
+    if (lb0 > lim) continue;
     aM[aN] = m; aT[aN] = ct; aF[aN] = cf; aS[aN] = cs;
     aIdx[aN] = classIdxOf(ct, cf, cs);
     aN++;
   }
   for (int i = 0; i < aN; i++) {
-    i32 cd = distJ[aIdx[i]];
+    i32 cd = distJGet(aIdx[i]);
     if (cd > lim) continue;
     i32 m = aM[i];
     i32 kcp = cpMove[cBase + m];
@@ -1407,7 +1449,7 @@ static void genKids(i32 o, i32 depth) {
           i32 ct2 = twistMove[kTwist[base + i] * 18 + m2];
           i32 cf2 = flipMove[kFlip[base + i] * 18 + m2];
           i32 cs2 = sliceMove[kSlice[base + i] * 18 + m2];
-          if (distJ[classIdxOf(ct2, cf2, cs2)] != 0) continue;
+          if (distJGet(classIdxOf(ct2, cf2, cs2)) != 0) continue;
           if (IN_P2[m2] != 0) continue;
           i32 permBase2 = m2 * 12;
           for (int to = 0; to < 12; to++) epScratch[to] = kidEp[EP_PERM[permBase2 + to]];
@@ -1456,7 +1498,7 @@ static void genKids(i32 o, i32 depth) {
           i32 ct2 = twistMove[kTwist[base + i] * 18 + m2];
           i32 cf2 = flipMove[kFlip[base + i] * 18 + m2];
           i32 cs2 = sliceMove[kSlice[base + i] * 18 + m2];
-          if (distJ[classIdxOf(ct2, cf2, cs2)] != 1) continue;
+          if (distJGet(classIdxOf(ct2, cf2, cs2)) != 1) continue;
           i32 permBase2 = m2 * 12;
           i8 gcEp[12];
           for (int to = 0; to < 12; to++) gcEp[to] = kidEp[EP_PERM[permBase2 + to]];
@@ -1469,7 +1511,7 @@ static void genKids(i32 o, i32 depth) {
             i32 ct3 = twistMove[ct2 * 18 + m3];
             i32 cf3 = flipMove[cf2 * 18 + m3];
             i32 cs3 = sliceMove[cs2 * 18 + m3];
-            if (distJ[classIdxOf(ct3, cf3, cs3)] != 0) continue;
+            if (distJGet(classIdxOf(ct3, cf3, cs3)) != 0) continue;
             i32 permBase3 = m3 * 12;
             for (int to = 0; to < 12; to++) epScratch[to] = gcEp[EP_PERM[permBase3 + to]];
             i32 epIdx = epCoordOfArr(epScratch, 0);
@@ -1712,6 +1754,7 @@ __attribute__((visibility("default"))) void init(void) {
   buildPrunePair(csPrun, 40320, 24, 10, cpMove, 18, P2_MOVES, spMoveW, 10, IDX10, 0, 0);
   buildPrunePair(esPrun, 40320, 24, 10, epMove, 10, IDX10, spMoveW, 10, IDX10, 0, 0);
   buildP2Exact();
+  buildCoordDists();
   buildCpBound();
   buildEpBound();
   buildSymPruning();
@@ -1820,6 +1863,14 @@ __attribute__((visibility("default"))) int solveGuaranteed(int job) {
 }
 
 __attribute__((visibility("default"))) int dbgP2Count(void) { return p2Count; }
+__attribute__((visibility("default"))) int dbgTcPrevOverflow(void) { return tcPrevOverflow; }
+__attribute__((visibility("default"))) int dbgGtc(int tc, int c, int which) { return which == 0 ? GtcCp[tc * 40320 + c] : GtcEp[tc * 40320 + c]; }
+__attribute__((visibility("default"))) int dbgTcOf(int t) { return twistClass[t]; }
+__attribute__((visibility("default"))) int dbgC8Of(int job, int orient) { return coord8OfArr(&stEpArr[(job * REPLICAS * ORIENTS + orient) * MAXD * 12]); }
+__attribute__((visibility("default"))) int dbgRootTcCp(int job, int orient) {
+  i32 o = job * REPLICAS * ORIENTS + orient;
+  return twistClass[oTwist0[o]] * 100000 + cpOfOrient(o);
+}
 static int gViolA, gViolB;
 __attribute__((visibility("default"))) int dbgCheckJoint(void) {
   int viol = 0;

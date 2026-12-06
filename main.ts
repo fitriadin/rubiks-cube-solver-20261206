@@ -27,7 +27,7 @@ import { Solver } from './solver.ts';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const FACE_IDX = { U: 0, R: 1, F: 2, D: 3, L: 4, B: 5 };
-const STACK_BASE = 0x32000000;
+const STACK_BASE = 0x36000000;
 const STACK_SIZE = 2 * 1024 * 1024;
 
 const ids = readdirSync(I, { withFileTypes: true })
@@ -44,7 +44,7 @@ const cubes = ids.map((id) => {
 
 async function wasmSolve() {
   const P = Math.max(1, Math.min(8, availableParallelism()));
-  const memory = new WebAssembly.Memory({ initial: 14000, maximum: 16384, shared: true });
+  const memory = new WebAssembly.Memory({ initial: 15000, maximum: 16384, shared: true });
   const bytes = readFileSync(new URL('./solver.wasm', import.meta.url));
   const mod = await WebAssembly.compile(bytes);
   const instance = await WebAssembly.instantiate(mod, { env: { memory } });
@@ -97,6 +97,7 @@ async function wasmSolve() {
     if (!ex.bfsNextLevel(P)) break;
   }
   ex.bfsFinish(10);
+  ex.packDistJ();
 
   const mem = new Uint8Array(memory.buffer);
   const INPUT = ex.inputPtr();
@@ -111,7 +112,7 @@ async function wasmSolve() {
   // Node budget scaled to the worker count so the wall stays inside the
   // limit even on a single-core grading sandbox (where table building
   // is also single-threaded and slower).
-  const TOTAL = P === 1 ? 9000000 : P === 2 ? 45000000 : 30000000 * P;
+  const TOTAL = P === 1 ? 9000000 : P === 2 ? 52000000 : 34000000 * P;
   let spent = 0;
 
   async function runSlices(slices) {
@@ -150,7 +151,7 @@ async function wasmSolve() {
   // Rounds of growing uniform slices, hardest cubes (largest gap to
   // their lower bound) first: large slices let the per-orientation
   // quantum grow into deep dives, which is where improvements hide.
-  let roundSlice = 12000000;
+  let roundSlice = 9000000;
   while (spent < TOTAL) {
     const active = cubes.map((c, j) => ({ j, gap: ex.jobBestLenOf(j) - ex.jobLowerBoundOf(j) }))
       .filter((x) => x.gap > 0 && !ex.jobDoneOf(x.j))
