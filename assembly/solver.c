@@ -1775,7 +1775,7 @@ static i32 runReplica(i32 job, i32 rep, i32 slice) {
       i32 o = rIdx * ORIENTS + oi;
       if (oProven[o] != 0) continue;
       progressed = 1;
-      i32 qcap = repQuantum[rIdx] * (14 - oD1[o]) / 4;
+      i32 qcap = repQuantum[rIdx] * (12 - oD1[o]) / 2;
       if (qcap < 250000) qcap = 250000;
       i32 cap = qcap < remaining ? qcap : remaining;
       i32 used = runOrientation(o, cap);
