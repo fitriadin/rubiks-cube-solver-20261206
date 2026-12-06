@@ -736,6 +736,8 @@ static i32 twistClass[2187];
 static i32 twistTieMask[2187];
 static i8 twistSymList[2187 * 16];
 static i8 twistSymCnt[2187];
+static i32 twistInfo[2187];
+static u64 twistSyms64[2187];
 static i32 twistRep[256];
 static i32 nTwistClass;
 static i32 flipAdj[16 * 495];
@@ -781,13 +783,19 @@ static void nbBuildRow(i32 mi, i32 f2, i32 *row) {
 }
 
 static inline i32 classIdxOf(i32 t, i32 f, i32 s) {
-  i32 tc = twistClass[t];
-  i32 cnt = twistSymCnt[t];
-  i8 *lst = &twistSymList[t * 16];
+  i32 info = twistInfo[t];
+  i32 tc = info & 255;
+  i32 cnt = (info >> 8) & 255;
+  if (cnt == 1) {
+    i32 sym = (info >> 16) & 15;
+    i32 fStar = flipSym[sym * 2048 + f] ^ flipAdj[sym * 495 + s];
+    return (tc * 2048 + fStar) * 496 + sliceSymT[sym * 495 + s];
+  }
+  u64 packed = twistSyms64[t];
   i32 fStar = 0x7FFFFFFF;
   i32 sStar = 0x7FFFFFFF;
   for (int k = 0; k < cnt; k++) {
-    i32 sym = lst[k];
+    i32 sym = (i32)((packed >> (k * 4)) & 15);
     i32 v = flipSym[sym * 2048 + f] ^ flipAdj[sym * 495 + s];
     if (v < fStar) { fStar = v; sStar = sliceSymT[sym * 495 + s]; }
     else if (v == fStar) {
@@ -893,6 +901,10 @@ static void buildSymPruning(void) {
       i32 cnt = 0;
       for (int sym = 0; sym < 16; sym++) if (mask & (1 << sym)) twistSymList[t * 16 + cnt++] = (i8)sym;
       twistSymCnt[t] = (i8)cnt;
+      twistInfo[t] = twistClass[t] | (cnt << 8) | ((cnt > 0 ? twistSymList[t * 16] : 0) << 16);
+      u64 packed = 0;
+      for (int k = 0; k < cnt; k++) packed |= (u64)(twistSymList[t * 16 + k] & 15) << (k * 4);
+      twistSyms64[t] = packed;
     }
   }
   // Transitions per (twistClass, f*) representative.
@@ -982,6 +994,11 @@ __attribute__((visibility("default"))) void bfsExpand(int participants) {
             word &= word - 1;
             if (s >= 495) continue;
             i32 s2raw = sliceMove[s * 18 + m];
+            if (mask == 1) {
+              i32 g2 = tc2 * 2048 + f2raw;
+              nextMask[g2 * 8 + (s2raw >> 6)] |= (u64)1 << (s2raw & 63);
+              continue;
+            }
             i32 fStar = 0x7FFFFFFF, sStar = 0x7FFFFFFF;
             for (int k = 0; k < nsym; k++) {
               i32 sym = syms[k];
@@ -1089,6 +1106,8 @@ static i32 oFlip0[MAXJOBS * REPLICAS * ORIENTS];
 static i32 oSlice0[MAXJOBS * REPLICAS * ORIENTS];
 static i32 oSpent[MAXJOBS * REPLICAS * ORIENTS];
 static i32 repSeed[MAXJOBS * REPLICAS];
+static i32 repNextOi[MAXJOBS * REPLICAS];
+static i32 oOrderArr[MAXJOBS * REPLICAS * ORIENTS];
 static i32 repSpent[MAXJOBS * REPLICAS];
 static i32 repQuantum[MAXJOBS * REPLICAS];
 static i32 gSeedW[MAXW];
@@ -1326,8 +1345,10 @@ static void genKids(i32 o, i32 depth) {
     aIdx[aN] = classIdxOf(ct, cf, cs);
     aN++;
   }
+  i32 aCd[18];
+  for (int i = 0; i < aN; i++) aCd[i] = distJGet(aIdx[i]);
   for (int i = 0; i < aN; i++) {
-    i32 cd = distJGet(aIdx[i]);
+    i32 cd = aCd[i];
     if (cd > lim) continue;
     i32 m = aM[i];
     i32 kcp = cpMove[cBase + m];
@@ -1684,6 +1705,7 @@ __attribute__((visibility("default"))) int newJob(int job) {
     repSeed[job * REPLICAS + rp] = rp * 7919;
     repSpent[job * REPLICAS + rp] = 0;
     repQuantum[job * REPLICAS + rp] = 500000;
+    repNextOi[job * REPLICAS + rp] = 0;
   }
   i32 lb = 0;
   i32 rcp[8], rco[8], rep[12], reo[12];
@@ -1715,6 +1737,25 @@ __attribute__((visibility("default"))) int newJob(int job) {
     }
   }
   jobLB[job] = lb;
+  // Orientation order: cheapest phase-1 distance first, so the quantum
+  // cycle spends its deep dives on the most promising G1 axes.
+  for (int rp = 0; rp < REPLICAS; rp++) {
+    i32 ord[ORIENTS];
+    for (int k = 0; k < ORIENTS; k++) ord[k] = k;
+    for (int a = 1; a < ORIENTS; a++) {
+      i32 v = ord[a];
+      i32 oV = (job * REPLICAS + rp) * ORIENTS + v;
+      int b = a - 1;
+      while (b >= 0) {
+        i32 oB = (job * REPLICAS + rp) * ORIENTS + ord[b];
+        if (oD1[oB] < oD1[oV] || (oD1[oB] == oD1[oV] && ord[b] < v)) break;
+        ord[b + 1] = ord[b];
+        b--;
+      }
+      ord[b + 1] = v;
+    }
+    for (int k = 0; k < ORIENTS; k++) oOrderArr[(job * REPLICAS + rp) * ORIENTS + k] = ord[k];
+  }
   return 0;
 }
 
@@ -1724,8 +1765,10 @@ static i32 runReplica(i32 job, i32 rep, i32 slice) {
   gSeed = repSeed[rIdx];
   while (remaining > 0) {
     int progressed = 0;
-    for (int oi = 0; oi < ORIENTS; oi++) {
+    for (int k = 0; k < ORIENTS; k++) {
       if (remaining <= 0) break;
+      i32 oi = oOrderArr[rIdx * ORIENTS + repNextOi[rIdx]];
+      repNextOi[rIdx] = (repNextOi[rIdx] + 1) % ORIENTS;
       i32 o = rIdx * ORIENTS + oi;
       if (oProven[o] != 0) continue;
       progressed = 1;
