@@ -46,6 +46,7 @@ static i32 gP2NodesW[MAXW], gP1PushesW[MAXW], gTryG1CallsW[MAXW], gGenKidsCallsW
 #define gTryG1Calls gTryG1CallsW[workerId]
 #define gGenKidsCalls gGenKidsCallsW[workerId]
 #define ORIENTS 6
+#define REPLICAS 1
 #define SOLVED_SLICE 494
 
 static u8 inputBuf[128];
@@ -825,19 +826,15 @@ static inline i32 classIdxOf(i32 t, i32 f, i32 s) {
   i32 cnt = twistSymCnt[t];
   i8 *lst = &twistSymList[t * 16];
   i32 fStar = 0x7FFFFFFF;
-  i32 mask2 = 0;
-  for (int k = 0; k < cnt; k++) {
-    i32 sym = lst[k];
-    i32 v = flipSym[sym * 2048 + f] ^ flipAdj[sym * 495 + s];
-    if (v < fStar) { fStar = v; mask2 = 1 << sym; }
-    else if (v == fStar) mask2 |= 1 << sym;
-  }
   i32 sStar = 0x7FFFFFFF;
   for (int k = 0; k < cnt; k++) {
     i32 sym = lst[k];
-    if (!(mask2 & (1 << sym))) continue;
-    i32 v = sliceSymT[sym * 495 + s];
-    if (v < sStar) sStar = v;
+    i32 v = flipSym[sym * 2048 + f] ^ flipAdj[sym * 495 + s];
+    if (v < fStar) { fStar = v; sStar = sliceSymT[sym * 495 + s]; }
+    else if (v == fStar) {
+      i32 sv = sliceSymT[sym * 495 + s];
+      if (sv < sStar) sStar = sv;
+    }
   }
   return (tc * 2048 + fStar) * 495 + sStar;
 }
@@ -1091,12 +1088,14 @@ __attribute__((visibility("default"))) void bfsMerge(int participants) {
   bfsAnyW[workerId] = any;
 }
 
-__attribute__((visibility("default"))) void bfsFinish(void) {
-  // Classes not reached within the BFS depth cap get the sentinel bound 11
-  // (their true distance is >= 11, so 11 remains a valid lower bound).
+__attribute__((visibility("default"))) void bfsFinish(int depthCap) {
+  // Classes not reached within the BFS depth cap get the sentinel bound
+  // depthCap+1 (their true distance is >= depthCap+1, a valid lower bound;
+  // with depthCap 11 and phase-1 diameter 12 this is exact everywhere).
   i32 total = nTwistClass * 2048 * 495;
-  for (i32 i = 0; i < total; i++) if (distJ[i] < 0) distJ[i] = 11;
-  if (maxDistJ < 11) maxDistJ = 11;
+  i32 sentinel = depthCap + 1;
+  for (i32 i = 0; i < total; i++) if (distJ[i] < 0) distJ[i] = (i8)sentinel;
+  if (maxDistJ < sentinel) maxDistJ = sentinel;
 }
 
 __attribute__((visibility("default"))) int bfsNextLevel(int participants) {
@@ -1132,51 +1131,56 @@ static i32 jobBestLen[MAXJOBS];
 static i32 jobLB[MAXJOBS];
 static u8 jobDone[MAXJOBS];
 
-static i32 oCp[MAXJOBS * ORIENTS * 8];
-static i32 oCo[MAXJOBS * ORIENTS * 8];
-static i32 oEp[MAXJOBS * ORIENTS * 12];
-static i32 oEo[MAXJOBS * ORIENTS * 12];
-static i32 oTwist0[MAXJOBS * ORIENTS];
-static i32 oFlip0[MAXJOBS * ORIENTS];
-static i32 oSlice0[MAXJOBS * ORIENTS];
-static i32 oSpent[MAXJOBS * ORIENTS];
-static i32 oLevelStart[MAXJOBS * ORIENTS];
-static i32 oLastLevelCost[MAXJOBS * ORIENTS];
-static i32 oD1[MAXJOBS * ORIENTS];
-static i32 oSp[MAXJOBS * ORIENTS];
-static u8 oProven[MAXJOBS * ORIENTS];
-static i32 oAxis[MAXJOBS * ORIENTS];
-static u8 oInv[MAXJOBS * ORIENTS];
+static i32 oCp[MAXJOBS * REPLICAS * ORIENTS * 8];
+static i32 oCo[MAXJOBS * REPLICAS * ORIENTS * 8];
+static i32 oEp[MAXJOBS * REPLICAS * ORIENTS * 12];
+static i32 oEo[MAXJOBS * REPLICAS * ORIENTS * 12];
+static i32 oTwist0[MAXJOBS * REPLICAS * ORIENTS];
+static i32 oFlip0[MAXJOBS * REPLICAS * ORIENTS];
+static i32 oSlice0[MAXJOBS * REPLICAS * ORIENTS];
+static i32 oSpent[MAXJOBS * REPLICAS * ORIENTS];
+static i32 repSeed[MAXJOBS * REPLICAS];
+static i32 repSpent[MAXJOBS * REPLICAS];
+static i32 repQuantum[MAXJOBS * REPLICAS];
+static i32 gSeedW[MAXW];
+#define gSeed gSeedW[workerId]
+static i32 oLevelStart[MAXJOBS * REPLICAS * ORIENTS];
+static i32 oLastLevelCost[MAXJOBS * REPLICAS * ORIENTS];
+static i32 oD1[MAXJOBS * REPLICAS * ORIENTS];
+static i32 oSp[MAXJOBS * REPLICAS * ORIENTS];
+static u8 oProven[MAXJOBS * REPLICAS * ORIENTS];
+static i32 oAxis[MAXJOBS * REPLICAS * ORIENTS];
+static u8 oInv[MAXJOBS * REPLICAS * ORIENTS];
 
-static i32 stTwist[MAXJOBS * ORIENTS * MAXD];
-static i32 stFlip[MAXJOBS * ORIENTS * MAXD];
-static i32 stSlice[MAXJOBS * ORIENTS * MAXD];
-static i8 stLastFace[MAXJOBS * ORIENTS * MAXD];
-static i8 stLastMove[MAXJOBS * ORIENTS * MAXD];
-static i8 stKidIdx[MAXJOBS * ORIENTS * MAXD];
-static i8 stKidCount[MAXJOBS * ORIENTS * MAXD];
-static u8 stKidsReady[MAXJOBS * ORIENTS * MAXD];
-static u8 stG1done[MAXJOBS * ORIENTS * MAXD];
-static u8 stG1ready[MAXJOBS * ORIENTS * MAXD];
-static i32 st8[MAXJOBS * ORIENTS * MAXD];
-static i32 stCp[MAXJOBS * ORIENTS * MAXD];
-static i32 stEp[MAXJOBS * ORIENTS * MAXD];
-static i8 stSp[MAXJOBS * ORIENTS * MAXD];
-static i8 stD2[MAXJOBS * ORIENTS * MAXD];
-static i8 stEpArr[MAXJOBS * ORIENTS * MAXD * 12];
+static i32 stTwist[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i32 stFlip[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i32 stSlice[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i8 stLastFace[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i8 stLastMove[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i8 stKidIdx[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i8 stKidCount[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static u8 stKidsReady[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static u8 stG1done[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static u8 stG1ready[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i32 st8[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i32 stCp[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i32 stEp[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i8 stSp[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i8 stD2[MAXJOBS * REPLICAS * ORIENTS * MAXD];
+static i8 stEpArr[MAXJOBS * REPLICAS * ORIENTS * MAXD * 12];
 
-static i8 kM[MAXJOBS * ORIENTS * MAXD * 18];
-static i32 kC8[MAXJOBS * ORIENTS * MAXD * 18];
-static i32 kTwist[MAXJOBS * ORIENTS * MAXD * 18];
-static i32 kFlip[MAXJOBS * ORIENTS * MAXD * 18];
-static i32 kSlice[MAXJOBS * ORIENTS * MAXD * 18];
-static i8 kCd[MAXJOBS * ORIENTS * MAXD * 18];
-static i8 kCdP[MAXJOBS * ORIENTS * MAXD * 18];
-static i8 kOrd[MAXJOBS * ORIENTS * MAXD * 18];
-static i32 kCp[MAXJOBS * ORIENTS * MAXD * 18];
-static i32 kEp[MAXJOBS * ORIENTS * MAXD * 18];
-static i8 kSp[MAXJOBS * ORIENTS * MAXD * 18];
-static i8 kD2[MAXJOBS * ORIENTS * MAXD * 18];
+static i8 kM[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i32 kC8[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i32 kTwist[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i32 kFlip[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i32 kSlice[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i8 kCd[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i8 kCdP[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i8 kOrd[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i32 kCp[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i32 kEp[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i8 kSp[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
+static i8 kD2[MAXJOBS * REPLICAS * ORIENTS * MAXD * 18];
 
 static i8 p2MW[MAXW * MAXD * 10], p2SpW[MAXW * MAXD * 10], p2DW[MAXW * MAXD * 10];
 static i32 p2CpW[MAXW * MAXD * 10], p2EpW[MAXW * MAXD * 10];
@@ -1374,12 +1378,11 @@ static void genKids(i32 o, i32 depth) {
     if (cd > lim) continue;
     i32 m = aM[i];
     i32 kcp = cpMove[cBase + m];
-    i32 kc8 = trans8[st8[si] * 18 + m];
     i32 cdi = cd > 20 ? 20 : cd;
     i32 f2v = cpF2[cdi * 40320 + kcp];
     if (depth + 1 + f2v >= jobBestLen[gJob]) continue;
     kM[base + n] = (i8)m; kTwist[base + n] = aT[i]; kFlip[base + n] = aF[i]; kSlice[base + n] = aS[i];
-    kCd[base + n] = (i8)cd; kCdP[base + n] = (i8)cd; kOrd[base + n] = (i8)f2v; kCp[base + n] = kcp; kC8[base + n] = kc8; kEp[base + n] = -1; kD2[base + n] = 99;
+    kCd[base + n] = (i8)cd; kCdP[base + n] = (i8)cd; kOrd[base + n] = (i8)f2v; kCp[base + n] = kcp; kEp[base + n] = -1; kD2[base + n] = 99;
     n++;
   }
   if (togo == 2) {
@@ -1507,23 +1510,35 @@ static void genKids(i32 o, i32 depth) {
     }
   }
   if (togo > 1) {
-    for (int b = 0; b < 512; b++) sortCnt[b] = 0;
-    for (int i = 0; i < n; i++) sortCnt[kOrd[base + i] * 16 + kCd[base + i]]++;
-    i32 sum = 0;
-    for (int b = 0; b < 512; b++) { i32 c = sortCnt[b]; sortCnt[b] = sum; sum += c; }
+    // Insertion sort by (kOrd, kCd, seeded tie-break): n <= 18, far
+    // cheaper than a 512-bucket counting sort at this size. The seed
+    // advances every 4M nodes per job, diversifying dive order over
+    // time without affecting completeness.
+    i32 kKey[18];
     for (int i = 0; i < n; i++) {
-      i32 pos = sortCnt[kOrd[base + i] * 16 + kCd[base + i]]++;
-      sortM[pos] = kM[base + i]; sortCd[pos] = kCd[base + i]; sortCdP[pos] = kCdP[base + i];
-      sortTw[pos] = kTwist[base + i]; sortFl[pos] = kFlip[base + i];
-      sortSl[pos] = kSlice[base + i]; sortCp[pos] = kCp[base + i];
-      sortOrd[pos] = kOrd[base + i]; sortC8[pos] = kC8[base + i];
+      u32 h = (u32)kTwist[base + i] * 2654435761u ^ (u32)kFlip[base + i] * 40503u ^
+              (u32)kSlice[base + i] * 65599u ^ (u32)kCp[base + i] * 31u ^ (u32)gSeed * 974711u;
+      kKey[i] = (kOrd[base + i] * 16 + kCd[base + i]) * 1024 + (gSeed == 0 ? 0 : (i32)((h >> 16) & 0x3FF));
     }
-    for (int i = 0; i < n; i++) {
-      kM[base + i] = sortM[i]; kCd[base + i] = sortCd[i]; kCdP[base + i] = sortCdP[i];
-      kTwist[base + i] = sortTw[i]; kFlip[base + i] = sortFl[i];
-      kSlice[base + i] = sortSl[i]; kCp[base + i] = sortCp[i];
-      kOrd[base + i] = sortOrd[i]; kC8[base + i] = sortC8[i];
-      kEp[base + i] = -1; kD2[base + i] = 99;
+    for (int i = 1; i < n; i++) {
+      i32 key = kKey[i];
+      i32 m = kM[base + i], tw = kTwist[base + i], fl = kFlip[base + i], sl = kSlice[base + i];
+      i32 cd = kCd[base + i], cdP = kCdP[base + i], cp = kCp[base + i], c8 = kC8[base + i], ord = kOrd[base + i];
+      i32 k = i - 1;
+      while (k >= 0 && kKey[k] > key) {
+        kKey[k + 1] = kKey[k];
+        kM[base + k + 1] = kM[base + k]; kTwist[base + k + 1] = kTwist[base + k];
+        kFlip[base + k + 1] = kFlip[base + k]; kSlice[base + k + 1] = kSlice[base + k];
+        kCd[base + k + 1] = kCd[base + k]; kCdP[base + k + 1] = kCdP[base + k];
+        kCp[base + k + 1] = kCp[base + k]; kC8[base + k + 1] = kC8[base + k];
+        kOrd[base + k + 1] = kOrd[base + k];
+        kEp[base + k + 1] = -1; kD2[base + k + 1] = 99;
+        k--;
+      }
+      kM[base + k + 1] = (i8)m; kTwist[base + k + 1] = tw; kFlip[base + k + 1] = fl; kSlice[base + k + 1] = sl;
+      kCd[base + k + 1] = (i8)cd; kCdP[base + k + 1] = (i8)cdP; kCp[base + k + 1] = cp; kC8[base + k + 1] = c8;
+      kOrd[base + k + 1] = (i8)ord; kEp[base + k + 1] = -1; kD2[base + k + 1] = 99;
+      kKey[k + 1] = key;
     }
   } else {
     for (int i = 1; i < n; i++) {
@@ -1557,12 +1572,22 @@ static void makeFrame(i32 o, i32 depth, i32 twist, i32 flip, i32 slice,
   i32 epBase = si * 12;
   if (depth == 0) {
     for (int i = 0; i < 12; i++) stEpArr[epBase + i] = (i8)oEp[o * 12 + i];
-  } else {
-    i32 parentBase = (si - 1) * 12;
-    i32 permBase = lastMove * 12;
-    for (int to = 0; to < 12; to++) stEpArr[epBase + to] = stEpArr[parentBase + EP_PERM[permBase + to]];
+  } else if (depth >= oD1[o] - 3) {
+    if (depth == oD1[o] - 3) {
+      // Parent epArr is stale (not maintained at shallow depths): replay.
+      for (int i = 0; i < 12; i++) stEpArr[epBase + i] = (i8)oEp[o * 12 + i];
+      for (int d = 1; d <= depth; d++) {
+        i32 mv = d == depth ? lastMove : stLastMove[o * MAXD + d];
+        i32 permBase = mv * 12;
+        for (int to = 0; to < 12; to++) epScratch[to] = stEpArr[epBase + EP_PERM[permBase + to]];
+        for (int to = 0; to < 12; to++) stEpArr[epBase + to] = epScratch[to];
+      }
+    } else {
+      i32 parentBase = (si - 1) * 12;
+      i32 permBase = lastMove * 12;
+      for (int to = 0; to < 12; to++) stEpArr[epBase + to] = stEpArr[parentBase + EP_PERM[permBase + to]];
+    }
   }
-  st8[si] = depth == 0 ? coord8OfArr(&stEpArr[epBase]) : trans8[st8[si - 1] * 18 + lastMove];
   if (depth == oD1[o] && twist == 0 && flip == 0 && slice == SOLVED_SLICE &&
       (depth == 0 || IN_P2[lastMove] == 0)) {
     if (preEp >= 0) {
@@ -1701,6 +1726,11 @@ __attribute__((visibility("default"))) int newJob(int job) {
   for (int i = 0; i < 12; i++) { jobEp[job * 12 + i] = ep[i]; jobEo[job * 12 + i] = eo[i]; }
   jobBestLen[job] = 31;
   jobDone[job] = 0;
+  for (int rp = 0; rp < REPLICAS; rp++) {
+    repSeed[job * REPLICAS + rp] = rp * 7919;
+    repSpent[job * REPLICAS + rp] = 0;
+    repQuantum[job * REPLICAS + rp] = 500000;
+  }
   i32 lb = 0;
   i32 rcp[8], rco[8], rep[12], reo[12];
   i32 icp[8], ico[8], iep[12], ieo[12];
@@ -1709,7 +1739,8 @@ __attribute__((visibility("default"))) int newJob(int job) {
     i32 d1 = dist1(twistOf(rco), flipOf(reo), sliceOf(rep));
     if (d1 > lb) lb = d1;
     for (int inv = 0; inv < 2; inv++) {
-      i32 o = job * ORIENTS + axis * 2 + inv;
+      for (int rp = 0; rp < REPLICAS; rp++) {
+      i32 o = (job * REPLICAS + rp) * ORIENTS + axis * 2 + inv;
       if (inv == 1) invertCube(rcp, rco, rep, reo, icp, ico, iep, ieo);
       i32 *scp = inv == 1 ? icp : rcp;
       i32 *sco = inv == 1 ? ico : rco;
@@ -1726,38 +1757,49 @@ __attribute__((visibility("default"))) int newJob(int job) {
       oProven[o] = 0;
       oAxis[o] = axis;
       oInv[o] = (u8)inv;
+      }
     }
   }
   jobLB[job] = lb;
   return 0;
 }
 
-__attribute__((visibility("default"))) int runJob(int job, int slice) {
-  gJob = job;
+static i32 runReplica(i32 job, i32 rep, i32 slice) {
   i32 remaining = slice;
-  i32 quantum = 500000;
-  while (remaining > 0 && jobDone[job] == 0) {
+  i32 rIdx = job * REPLICAS + rep;
+  gSeed = repSeed[rIdx];
+  while (remaining > 0) {
     int progressed = 0;
     for (int oi = 0; oi < ORIENTS; oi++) {
       if (remaining <= 0) break;
-      i32 o = job * ORIENTS + oi;
+      i32 o = rIdx * ORIENTS + oi;
       if (oProven[o] != 0) continue;
       progressed = 1;
-      i32 cap = quantum < remaining ? quantum : remaining;
+      i32 cap = repQuantum[rIdx] < remaining ? repQuantum[rIdx] : remaining;
       i32 used = runOrientation(o, cap);
       remaining -= used;
-      if (jobDone[job] != 0) break;
+      repSpent[rIdx] += used;
+      if (repSpent[rIdx] >= (repSeed[rIdx] - rep * 7919 + 1) * 4000000) {
+        repSeed[rIdx]++;
+        gSeed = repSeed[rIdx];
+      }
     }
     if (!progressed) break;
-    quantum *= 2;
-    int allProven = 1;
-    for (int oi = 0; oi < ORIENTS; oi++) if (oProven[job * ORIENTS + oi] == 0) allProven = 0;
-    if (allProven) jobDone[job] = 1;
+    if (repQuantum[rIdx] < 32000000) repQuantum[rIdx] *= 2;
   }
-  int allProven = 1;
-  for (int oi = 0; oi < ORIENTS; oi++) if (oProven[job * ORIENTS + oi] == 0) allProven = 0;
-  if (allProven) jobDone[job] = 1;
   return slice - remaining;
+}
+
+__attribute__((visibility("default"))) int runJob(int job, int slice) {
+  gJob = job;
+  if (jobDone[job] != 0) return 0;
+  repQuantum[job * REPLICAS] = 500000;
+  i32 used = runReplica(job, 0, slice);
+  int allProven = 1;
+  for (int o = job * REPLICAS * ORIENTS; o < (job + 1) * REPLICAS * ORIENTS; o++)
+    if (oProven[o] == 0) allProven = 0;
+  if (allProven) jobDone[job] = 1;
+  return used;
 }
 
 __attribute__((visibility("default"))) int jobBestLenOf(int job) { return jobBestLen[job]; }
@@ -1773,7 +1815,7 @@ __attribute__((visibility("default"))) int getSolution(int job) {
 
 __attribute__((visibility("default"))) int solveGuaranteed(int job) {
   gJob = job;
-  runOrientation(job * ORIENTS, 2147483647);
+  runOrientation(job * REPLICAS * ORIENTS, 2147483647);
   return getSolution(job);
 }
 
@@ -1924,9 +1966,9 @@ __attribute__((visibility("default"))) int dbgSplit(int which) {
 }
 __attribute__((visibility("default"))) double dbgCountLevel(int job, int orient, int level) {
   // Count phase-1 nodes in the level tree (exact dist1 pruning, move rules).
-  i32 t0 = oTwist0[job * ORIENTS + orient];
-  i32 f0 = oFlip0[job * ORIENTS + orient];
-  i32 s0 = oSlice0[job * ORIENTS + orient];
+  i32 t0 = oTwist0[job * REPLICAS * ORIENTS + orient];
+  i32 f0 = oFlip0[job * REPLICAS * ORIENTS + orient];
+  i32 s0 = oSlice0[job * REPLICAS * ORIENTS + orient];
   static i32 stT[32], stF[32], stS[32], stM[32], stI[32];
   static i32 kT[32 * 18], kF[32 * 18], kS[32 * 18], kMv[32 * 18], kN[32];
   double count = 0;

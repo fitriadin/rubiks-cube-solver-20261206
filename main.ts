@@ -96,7 +96,7 @@ async function wasmSolve() {
     }
     if (!ex.bfsNextLevel(P)) break;
   }
-  ex.bfsFinish();
+  ex.bfsFinish(10);
 
   const mem = new Uint8Array(memory.buffer);
   const INPUT = ex.inputPtr();
@@ -108,11 +108,10 @@ async function wasmSolve() {
   }
 
   const FIRST = 2000000;
-  const NEXT = 8000000;
   // Node budget scaled to the worker count so the wall stays inside the
   // limit even on a single-core grading sandbox (where table building
   // is also single-threaded and slower).
-  const TOTAL = P === 1 ? 9000000 : P === 2 ? 34000000 : 21250000 * P;
+  const TOTAL = P === 1 ? 9000000 : P === 2 ? 45000000 : 30000000 * P;
   let spent = 0;
 
   async function runSlices(slices) {
@@ -125,7 +124,13 @@ async function wasmSolve() {
       return;
     }
     const byWorker = Array.from({ length: P }, () => []);
-    for (const [j, slice] of slices) byWorker[j % P].push([j, slice]);
+    const load = new Array(P).fill(0);
+    for (const [j, slice] of [...slices].sort((a, b) => b[1] - a[1])) {
+      let w = 0;
+      for (let k = 1; k < P; k++) if (load[k] < load[w]) w = k;
+      byWorker[w].push([j, slice]);
+      load[w] += slice;
+    }
     await Promise.all(byWorker.map(async (queue, w) => {
       for (const [j, slice] of queue) {
         const r = await callWorker(w, { type: 'run', job: j, slice });
@@ -142,20 +147,25 @@ async function wasmSolve() {
       else await new Promise((resolve) => { pending.set('g' + j, resolve); workers[j % P].postMessage({ type: 'guaranteed', job: j }); });
     }
   }
+  // Rounds of growing uniform slices, hardest cubes (largest gap to
+  // their lower bound) first: large slices let the per-orientation
+  // quantum grow into deep dives, which is where improvements hide.
+  let roundSlice = 12000000;
   while (spent < TOTAL) {
     const active = cubes.map((c, j) => ({ j, gap: ex.jobBestLenOf(j) - ex.jobLowerBoundOf(j) }))
-      .filter((x) => x.gap > 0 && !ex.jobDoneOf(x.j));
+      .filter((x) => x.gap > 0 && !ex.jobDoneOf(x.j))
+      .sort((a, b) => b.gap - a.gap || a.j - b.j);
     if (active.length === 0) break;
-    const totalGap = active.reduce((s, x) => s + x.gap, 0);
     const slices = new Map();
     let budget = TOTAL - spent;
     for (const x of active) {
       if (budget <= 0) break;
-      const slice = Math.min(budget, Math.max(Math.floor(NEXT / 4), Math.floor(NEXT * x.gap / totalGap)));
+      const slice = Math.min(budget, roundSlice);
       slices.set(x.j, slice);
       budget -= slice;
     }
     await runSlices(slices);
+    roundSlice *= 2;
   }
 
   const solutions = cubes.map((c, j) => {
