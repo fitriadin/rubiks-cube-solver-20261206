@@ -1,9 +1,10 @@
 import { parentPort } from 'node:worker_threads';
 
-const STACK_BASE = 0x32000000, STACK_SIZE = 2 * 1024 * 1024;
+const STACK_BASE = 0x28000000, STACK_SIZE = 2 * 1024 * 1024;
 let ex = null;
 
 parentPort.on('message', async (msg) => {
+  try {
   if (msg.type === 'init') {
     const instance = await WebAssembly.instantiate(msg.module, { env: { memory: msg.memory } });
     ex = instance.exports;
@@ -30,5 +31,8 @@ parentPort.on('message', async (msg) => {
     ex.solveGuaranteed(msg.job);
     parentPort.postMessage({ type: 'guaranteedDone', job: msg.job, best: ex.jobBestLenOf(msg.job) });
     return;
+  }
+  } catch (err) {
+    parentPort.postMessage({ type: 'fatal', message: String(err && err.message || err) });
   }
 });

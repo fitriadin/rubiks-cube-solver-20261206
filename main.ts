@@ -27,7 +27,7 @@ import { Solver } from './solver.ts';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const FACE_IDX = { U: 0, R: 1, F: 2, D: 3, L: 4, B: 5 };
-const STACK_BASE = 0x36000000;
+const STACK_BASE = 0x28000000;
 const STACK_SIZE = 2 * 1024 * 1024;
 
 const ids = readdirSync(I, { withFileTypes: true })
@@ -43,13 +43,13 @@ const cubes = ids.map((id) => {
 });
 
 async function wasmSolve() {
-  const P = Math.max(1, Math.min(8, availableParallelism()));
-  const memory = new WebAssembly.Memory({ initial: 15000, maximum: 16384, shared: true });
+  const P = Math.max(1, Math.min(4, availableParallelism()));
+  const memory = new WebAssembly.Memory({ initial: 10500, maximum: 16384, shared: true });
   const bytes = readFileSync(new URL('./solver.wasm', import.meta.url));
   const mod = await WebAssembly.compile(bytes);
   const instance = await WebAssembly.instantiate(mod, { env: { memory } });
   const ex = instance.exports;
-  ex.__stack_pointer.value = STACK_BASE + (P === 1 ? 1 : 9) * STACK_SIZE;
+  ex.__stack_pointer.value = STACK_BASE + (P === 1 ? 1 : 5) * STACK_SIZE;
   if (ex.__heap_base.value > STACK_BASE) throw new Error('wasm statics exceed stack base');
 
   const workers = [];
@@ -67,10 +67,21 @@ async function wasmSolve() {
     workers[w].postMessage({ ...msg, seq: s });
   });
 
+  let fatal = null;
+  const failAll = (err) => {
+    if (fatal) return;
+    fatal = err;
+    for (const resolve of pending.values()) resolve({ type: 'fatal' });
+    pending.clear();
+    for (const type of Object.keys(barriers)) barriers[type]?.();
+  };
   if (P > 1) {
     for (let w = 0; w < P; w++) {
       const wk = new Worker(new URL('./worker.mjs', import.meta.url));
+      wk.on('error', (err) => failAll(err));
+      wk.on('exit', (code) => { if (code !== 0) failAll(new Error(`worker exited ${code}`)); });
       wk.on('message', (msg) => {
+        if (msg.type === 'fatal') { failAll(new Error(msg.message || 'worker failure')); return; }
         if (msg.type === 'ready') { pending.get('ready' + msg.workerId)?.(); return; }
         if (msg.type === 'runDone') { pending.get(msg.seq)?.(msg); pending.delete(msg.seq); return; }
         if (msg.type === 'guaranteedDone') { pending.get('g' + msg.job)?.(msg); return; }
@@ -86,6 +97,7 @@ async function wasmSolve() {
 
   ex.init();
   for (let lvl = 0; lvl < 10; lvl++) {
+    if (fatal) throw fatal;
     ex.bfsCollect();
     if (P === 1) {
       ex.bfsExpand(1);
@@ -108,6 +120,7 @@ async function wasmSolve() {
     if (ex.newJob(j) !== 0) throw new Error(`newJob failed for ${cubes[j].id}`);
   }
 
+  if (fatal) throw fatal;
   const FIRST = 2000000;
   // Node budget scaled to the worker count so the wall stays inside the
   // limit even on a single-core grading sandbox (where table building
@@ -220,7 +233,13 @@ try {
 } catch (err) {
   solutions = null;
 }
-if (solutions === null) solutions = jsSolve();
+if (solutions === null) {
+  try {
+    solutions = jsSolve();
+  } catch (err) {
+    solutions = cubes.map(() => null);
+  }
+}
 
 const fallback = new Solver();
 for (let j = 0; j < cubes.length; j++) {

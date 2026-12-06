@@ -24,10 +24,10 @@ typedef long long i64;
 
 #define MAXD 64
 #define MAXJOBS 16
-#define MAXW 9
+#define MAXW 5
 // Per-instance worker identity derived from the shadow-stack region:
 // JS sets __stack_pointer to STACK_BASE + (w+1)*STACK_SIZE per instance.
-#define STACK_BASE 0x36000000
+#define STACK_BASE 0x28000000
 #define STACK_SHIFT 21
 static inline i32 getW(void) {
   i32 marker;
@@ -740,21 +740,13 @@ static i32 twistRep[256];
 static i32 nTwistClass;
 static i32 flipAdj[16 * 495];
 static i32 conjMove[16 * 18];
-#define NCLASS (192 * 2048 * 495)
-static i8 distJ[NCLASS];
+#define NCLASS (192 * 2048 * 496)
+static u8 distJ[NCLASS / 2];
 static inline i32 distJGet(i32 idx) {
   return ((u8)distJ[idx >> 1] >> ((idx & 1) << 2)) & 15;
 }
 
-__attribute__((visibility("default"))) void packDistJ(void) {
-  // In-place nibble packing (write index <= read index, forward pass).
-  i32 total = nTwistClass * 2048 * 495;
-  for (i32 i = 0; i < total; i += 2) {
-    i32 lo = distJ[i] & 15;
-    i32 hi = (i + 1 < total ? distJ[i + 1] : 0) & 15;
-    distJ[i >> 1] = (i8)(lo | (hi << 4));
-  }
-}
+__attribute__((visibility("default"))) void packDistJ(void) {}
 static i32 maxDistJ;
 static i32 gSymViol;
 static u64 transC[192 * 2048 * 18]; // tc2 | tieMask2<<8 | f2<<24
@@ -803,7 +795,7 @@ static inline i32 classIdxOf(i32 t, i32 f, i32 s) {
       if (sv < sStar) sStar = sv;
     }
   }
-  return (tc * 2048 + fStar) * 495 + sStar;
+  return (tc * 2048 + fStar) * 496 + sStar;
 }
 
 static void bfsSetup(void);
@@ -933,8 +925,6 @@ static void buildSymPruning(void) {
 static u64 curMask[192 * 2048 * 8];
 static u64 nextMaskW[8 * 192 * 2048 * 8];
 static u64 visMask[192 * 2048 * 8];
-static i32 itGM2[192 * 2048 * 18];
-static i32 rowStart[512 * 2048];
 static i32 rowUsed[512 * 2048];
 static i32 rowBufW[MAXW * 495];
 static i32 gBfsNUsed, gBfsNItems, gBfsLevel;
@@ -947,79 +937,13 @@ static i32 activeCntW[MAXW];
 // from some twist in the class) of (len + goalDist[end]). Valid lower
 // bounds on remaining moves; tables are 168x40320 bytes (cache-sized).
 static i32 tcPrevOverflow;
-static i8 GtcCp[192 * 40320];
-static i8 GtcEp[192 * 40320];
-
-static void buildTcBounds(void) {
-  // tcPrev[tc'][m]: list of tc with some t in tc, twistMove[t][m] in tc'.
-  static i8 tcPrevCnt[192 * 18];
-  static i16 tcPrevList[192 * 18 * 32];
-  for (int i = 0; i < 192 * 18; i++) tcPrevCnt[i] = 0;
-  for (int t = 0; t < 2187; t++) {
-    i32 tc = twistClass[t];
-    for (int m = 0; m < 18; m++) {
-      i32 tc2 = twistClass[twistMove[t * 18 + m]];
-      i32 base = tc2 * 18 + m;
-      int found = 0;
-      for (int k = 0; k < tcPrevCnt[base]; k++) if (tcPrevList[base * 32 + k] == tc) found = 1;
-      if (!found) { if (tcPrevCnt[base] < 32) tcPrevList[base * 32 + tcPrevCnt[base]++] = (i16)tc; else tcPrevOverflow++; }
-    }
-  }
-  static u16 cpInv[40320 * 18];
-  static u16 c8Inv[40320 * 18];
-  for (int c = 0; c < 40320; c++) for (int m = 0; m < 18; m++) cpInv[cpMove[c * 18 + m] * 18 + m] = (u16)c;
-  for (int c = 0; c < 40320; c++) for (int m = 0; m < 18; m++) c8Inv[trans8[c * 18 + m] * 18 + m] = (u16)c;
-  i32 tc0 = twistClass[0];
-  for (int which = 0; which < 2; which++) {
-    i8 *G = which == 0 ? GtcCp : GtcEp;
-    i8 *goalDist = which == 0 ? cpDist : epDist8;
-    u16 *inv = which == 0 ? cpInv : c8Inv;
-    i32 total = nTwistClass * 40320;
-    for (int i = 0; i < total; i++) G[i] = 99;
-    // Multi-source BFS by distance layers (unit edges): layer d holds
-    // states whose min (goalDist + path length) equals d. Frontier
-    // arrays borrow nextMaskW (zeroed again below for the class BFS).
-    i32 *frontA = (i32 *)nextMaskW;
-    i32 *frontB = (i32 *)nextMaskW + 16 * 1024 * 1024;
-    i32 nB = 0;
-    for (int d = 0; d < 64; d++) {
-      i32 nA = 0;
-      for (int i = 0; i < nB; i++) frontA[nA++] = frontB[i];
-      nB = 0;
-      for (int c = 0; c < 40320; c++) {
-        if (goalDist[c] != d) continue;
-        i32 st = tc0 * 40320 + c;
-        if (G[st] == 99) { G[st] = (i8)d; frontA[nA++] = st; }
-      }
-      for (int i = 0; i < nA; i++) {
-        i32 cur = frontA[i];
-        i32 tc = cur / 40320, c = cur % 40320;
-        for (int m = 0; m < 18; m++) {
-          i32 pc = inv[c * 18 + m];
-          i32 base = tc * 18 + m;
-          for (int k = 0; k < tcPrevCnt[base]; k++) {
-            i32 pred = tcPrevList[base * 32 + k] * 40320 + pc;
-            if (G[pred] == 99) {
-              G[pred] = (i8)(d + 1);
-              frontB[nB++] = pred;
-            }
-          }
-        }
-      }
-      if (nA == 0 && d > 20) break;
-    }
-  }
-  // Queue borrowed nextMaskW; restore it to zeros for the class BFS.
-  for (int i = 0; i < 8 * 192 * 2048 * 8; i++) nextMaskW[i] = 0;
-}
 
 static void bfsSetup(void) {
   i32 nGroups = nTwistClass * 2048;
-  i32 total = nGroups * 495;
-  for (i32 i = 0; i < total; i++) distJ[i] = -1;
+  for (i32 i = 0; i < (192 * 2048 * 496) / 2; i++) distJ[i] = 0xFF;
   i32 startIdx = classIdxOf(0, 0, SOLVED_SLICE);
-  distJ[startIdx] = 0;
-  i32 startG = startIdx / 495, startS = startIdx % 495;
+  distJ[startIdx >> 1] &= (u8)~(15 << ((startIdx & 1) * 4));
+  i32 startG = startIdx / 496, startS = startIdx % 496;
   curMask[startG * 8 + (startS >> 6)] |= (u64)1 << (startS & 63);
   visMask[startG * 8 + (startS >> 6)] |= (u64)1 << (startS & 63);
   for (int i = 0; i < MAXW; i++) activeCntW[i] = 0;
@@ -1100,7 +1024,7 @@ __attribute__((visibility("default"))) void bfsMerge(int participants) {
       while (word) {
         int s = w * 64 + __builtin_ctzll(word);
         word &= word - 1;
-        if (s < 495) distJ[g * 495 + s] = (i8)(gBfsLevel + 1);
+        if (s < 495) { i32 di = g * 496 + s; distJ[di >> 1] = (u8)((distJ[di >> 1] & ~(15 << ((di & 1) * 4))) | ((gBfsLevel + 1) << ((di & 1) * 4))); }
       }
     }
     if (gAny) myActive[myCnt++] = g;
@@ -1113,9 +1037,13 @@ __attribute__((visibility("default"))) void bfsFinish(int depthCap) {
   // Classes not reached within the BFS depth cap get the sentinel bound
   // depthCap+1 (their true distance is >= depthCap+1, a valid lower bound;
   // with depthCap 11 and phase-1 diameter 12 this is exact everywhere).
-  i32 total = nTwistClass * 2048 * 495;
+  i32 total = nTwistClass * 2048 * 496;
   i32 sentinel = depthCap + 1;
-  for (i32 i = 0; i < total; i++) if (distJ[i] < 0) distJ[i] = (i8)sentinel;
+  for (i32 i = 0; i < total; i++) {
+    u8 b = distJ[i >> 1];
+    i32 v = (i & 1) ? (b >> 4) : (b & 15);
+    if (v == 15) distJ[i >> 1] = (u8)((b & ~(15 << ((i & 1) * 4))) | (sentinel << ((i & 1) * 4)));
+  }
   if (maxDistJ < sentinel) maxDistJ = sentinel;
 }
 
@@ -1846,14 +1774,7 @@ __attribute__((visibility("default"))) int solveGuaranteed(int job) {
 }
 
 __attribute__((visibility("default"))) int dbgP2Count(void) { return p2Count; }
-__attribute__((visibility("default"))) int dbgTcPrevOverflow(void) { return tcPrevOverflow; }
-__attribute__((visibility("default"))) int dbgGtc(int tc, int c, int which) { return which == 0 ? GtcCp[tc * 40320 + c] : GtcEp[tc * 40320 + c]; }
-__attribute__((visibility("default"))) int dbgTcOf(int t) { return twistClass[t]; }
-__attribute__((visibility("default"))) int dbgC8Of(int job, int orient) { return coord8OfArr(&stEpArr[(job * REPLICAS * ORIENTS + orient) * MAXD * 12]); }
-__attribute__((visibility("default"))) int dbgRootTcCp(int job, int orient) {
-  i32 o = job * REPLICAS * ORIENTS + orient;
-  return twistClass[oTwist0[o]] * 100000 + cpOfOrient(o);
-}
+__attribute__((visibility("default"))) int dbgTcPrevOverflow(void) { return 0; }
 static int gViolA, gViolB;
 __attribute__((visibility("default"))) int dbgCheckJoint(void) {
   int viol = 0;
@@ -1864,18 +1785,18 @@ __attribute__((visibility("default"))) int dbgCheckJoint(void) {
     i32 tRep = twistRep[tc];
     for (int f = 0; f < 2048; f++) {
       for (int s = 0; s < 495; s++) {
-        i32 idx = (tc * 2048 + f) * 495 + s;
-        i32 d = distJ[idx];
+        i32 idx = (tc * 2048 + f) * 496 + s;
+        i32 d = distJGet(idx);
         int canonical = (classIdxOf(tRep, f, s) == idx);
-        if (canonical && d < 0) { gViolA++; continue; }
-        if (!canonical && d >= 0) { gViolB++; continue; }
+        if (canonical && d == 15) { gViolA++; continue; }
+        if (!canonical && d != 15) { gViolB++; continue; }
         if (d <= 0) continue;
         int ok = 0;
         for (int m = 0; m < 18 && !ok; m++) {
           i32 t2 = twistMove[tRep * 18 + m];
           i32 f2 = flipMove[f * 18 + m];
           i32 s2 = sliceMove[s * 18 + m];
-          if (distJ[classIdxOf(t2, f2, s2)] == d - 1) ok = 1;
+          if (distJGet(classIdxOf(t2, f2, s2)) == d - 1) ok = 1;
         }
         if (!ok) viol++;
       }
@@ -2022,7 +1943,7 @@ __attribute__((visibility("default"))) double dbgCountLevel(int job, int orient,
         i32 ct = twistMove[stT[depth] * 18 + m];
         i32 cf = flipMove[stF[depth] * 18 + m];
         i32 cs = sliceMove[stS[depth] * 18 + m];
-        if (distJ[classIdxOf(ct, cf, cs)] > lim) continue;
+        if (distJGet(classIdxOf(ct, cf, cs)) > lim) continue;
         kT[depth * 18 + n] = ct; kF[depth * 18 + n] = cf; kS[depth * 18 + n] = cs; kMv[depth * 18 + n] = m;
         n++;
       }
@@ -2052,7 +1973,7 @@ __attribute__((visibility("default"))) int dbgDistinctMasks(void) {
   return n;
 }
 __attribute__((visibility("default"))) int dbgMaxDistJ(void) { return maxDistJ; }
-__attribute__((visibility("default"))) int dbgDistJ(int t, int f, int s) { return distJ[classIdxOf(t, f, s)]; }
+__attribute__((visibility("default"))) int dbgDistJ(int t, int f, int s) { return distJGet(classIdxOf(t, f, s)); }
 
 __attribute__((visibility("default"))) void *memset(void *dst, int c, unsigned long n) {
   u8 *d = (u8 *)dst;
