@@ -125,7 +125,7 @@ async function wasmSolve() {
   // Node budget scaled to the worker count so the wall stays inside the
   // limit even on a single-core grading sandbox (where table building
   // is also single-threaded and slower).
-  const TOTAL = P === 1 ? 9000000 : P === 2 ? 62000000 : 42500000 * P;
+  const TOTAL = P === 1 ? 9000000 : P === 2 ? 62000000 : 45000000 * P;
   let spent = 0;
 
   async function runSlices(slices) {
@@ -164,11 +164,20 @@ async function wasmSolve() {
   // Rounds of growing uniform slices, hardest cubes (largest gap to
   // their lower bound) first: large slices let the per-orientation
   // quantum grow into deep dives, which is where improvements hide.
+  // Gap ties break toward the cube whose cheapest orientation level
+  // still has the most estimated work left: a large surviving level
+  // means unexplored candidates remain, while a nearly-exhausted
+  // level mostly proves what is already known.
+  const cubeRemaining = (j) => {
+    let m = Infinity;
+    for (let o = 0; o < 6; o++) m = Math.min(m, ex.orientRemainingOf(j, o));
+    return m;
+  };
   let roundSlice = 9000000;
   while (spent < TOTAL) {
-    const active = cubes.map((c, j) => ({ j, gap: ex.jobBestLenOf(j) - ex.jobLowerBoundOf(j) }))
+    const active = cubes.map((c, j) => ({ j, gap: ex.jobBestLenOf(j) - ex.jobLowerBoundOf(j), rem: cubeRemaining(j) }))
       .filter((x) => x.gap > 0 && !ex.jobDoneOf(x.j))
-      .sort((a, b) => b.gap - a.gap || a.j - b.j);
+      .sort((a, b) => b.gap - a.gap || b.rem - a.rem || a.j - b.j);
     if (active.length === 0) break;
     const slices = new Map();
     let budget = TOTAL - spent;

@@ -59,9 +59,9 @@ itself (the grader mounts it).
 
 | | Score (of 1,000,000) | Solution lengths |
 |---|---|---|
-| This solver | **754,044** | 19, 18, 18, 19, 18, 17, 19, 18, 19, 16 |
+| This solver | **806,192** | 19, 18, 17, 16, 18, 15, 18, 18, 18, 16 |
 
-Wall time for the whole set (table build included): ~49 seconds on a
+Wall time for the whole set (table build included): ~56 seconds on a
 CPU-throttled 4-vCPU VM (limit 60). Two consecutive runs produce
 byte-identical outputs; every solution is verified by replay before it
 is written.
